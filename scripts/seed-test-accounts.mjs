@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import mongoose from 'mongoose';
+import { randomUUID } from 'node:crypto';
+import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
 
 function readEnvFile() {
@@ -21,64 +22,97 @@ function readEnvFile() {
   return result;
 }
 
-async function upsertUser(db, { email, password, role, subscription_status, full_name }) {
-  const users = db.collection('Users');
+async function upsertUser(pool, { email, password, role, subscription_status, full_name }) {
   const passwordHash = await bcrypt.hash(password, 10);
-  const now = new Date();
+  const userId = randomUUID();
 
-  const result = await users.findOneAndUpdate(
-    { email },
-    {
-      $set: {
-        email,
-        password: passwordHash,
-        role,
-        subscription_status,
-        full_name,
-        updated_at: now
-      },
-      $setOnInsert: {
-        created_at: now
-      }
-    },
-    {
-      upsert: true,
-      returnDocument: 'after'
-    }
+  await pool.query(
+    `INSERT INTO users (
+      id, email, password, role, subscription_status, full_name, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())
+    ON DUPLICATE KEY UPDATE
+      password = VALUES(password),
+      role = VALUES(role),
+      subscription_status = VALUES(subscription_status),
+      full_name = VALUES(full_name),
+      updated_at = NOW()`,
+    [userId, email, passwordHash, role, subscription_status, full_name]
   );
 
-  return result;
+  const [rows] = await pool.query('SELECT id FROM users WHERE email = ? LIMIT 1', [email]);
+  return rows[0];
 }
 
-async function upsertPoints(db, userId, balance) {
-  const points = db.collection('Points');
-  const now = new Date();
+async function upsertPoints(pool, userId, balance) {
+  const pointsId = randomUUID();
 
-  await points.updateOne(
-    { user_id: userId },
-    {
-      $set: {
-        user_id: userId,
-        balance,
-        total_earned: Math.max(balance, 0),
-        total_spent: 0,
-        last_updated: now
-      }
-    },
-    { upsert: true }
+  await pool.query(
+    `INSERT INTO points (
+      id, user_id, balance, total_earned, total_spent, last_updated
+    ) VALUES (?, ?, ?, ?, 0, NOW())
+    ON DUPLICATE KEY UPDATE
+      balance = VALUES(balance),
+      total_earned = VALUES(total_earned),
+      total_spent = 0,
+      last_updated = NOW()`,
+    [pointsId, userId, balance, Math.max(balance, 0)]
   );
 }
 
 async function main() {
   const env = readEnvFile();
-  const uri = env.MONGODB_URI;
+  const mysqlUrl = env.MYSQL_URL;
+  const mysqlHost = env.MYSQL_HOST;
+  const mysqlUser = env.MYSQL_USER;
+  const mysqlPassword = env.MYSQL_PASSWORD;
+  const mysqlDatabase = env.MYSQL_DATABASE;
+  const mysqlPort = Number(env.MYSQL_PORT || 3306);
 
-  if (!uri) {
-    throw new Error('MONGODB_URI not found in .env');
+  if (!mysqlUrl && (!mysqlHost || !mysqlUser || !mysqlDatabase)) {
+    throw new Error('MYSQL_URL or MYSQL_HOST/MYSQL_USER/MYSQL_DATABASE not found in .env');
   }
 
-  await mongoose.connect(uri, { dbName: 'club_wine' });
-  const db = mongoose.connection.db;
+  const pool = mysqlUrl
+    ? mysql.createPool({ uri: mysqlUrl, connectionLimit: 5 })
+    : mysql.createPool({
+        host: mysqlHost,
+        port: mysqlPort,
+        user: mysqlUser,
+        password: mysqlPassword,
+        database: mysqlDatabase,
+        connectionLimit: 5
+      });
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id CHAR(36) PRIMARY KEY,
+      email VARCHAR(255) NOT NULL UNIQUE,
+      password VARCHAR(255) NOT NULL,
+      xendit_customer_id VARCHAR(255) NULL,
+      full_name VARCHAR(255) NULL,
+      phone VARCHAR(50) NULL,
+      address TEXT NULL,
+      birth_date DATETIME NULL,
+      profile_photo TEXT NULL,
+      subscription_status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+      subscription_id VARCHAR(255) NULL,
+      role VARCHAR(32) NOT NULL DEFAULT 'user',
+      created_at DATETIME NOT NULL,
+      updated_at DATETIME NOT NULL
+    ) ENGINE=InnoDB;
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS points (
+      id CHAR(36) PRIMARY KEY,
+      user_id CHAR(36) NOT NULL UNIQUE,
+      balance BIGINT NOT NULL DEFAULT 0,
+      total_earned BIGINT NOT NULL DEFAULT 0,
+      total_spent BIGINT NOT NULL DEFAULT 0,
+      last_updated DATETIME NOT NULL,
+      CONSTRAINT fk_points_user_seed FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB;
+  `);
 
   const testAccounts = [
     {
@@ -108,19 +142,16 @@ async function main() {
   ];
 
   for (const account of testAccounts) {
-    const updatedUser = await upsertUser(db, account);
-    await upsertPoints(db, updatedUser._id, account.points);
+    const updatedUser = await upsertUser(pool, account);
+    await upsertPoints(pool, updatedUser.id, account.points);
     console.log(`Seeded ${account.email} as ${account.role}/${account.subscription_status}`);
   }
 
-  await mongoose.disconnect();
+  await pool.end();
   console.log('Test account seed complete');
 }
 
 main().catch(async (error) => {
   console.error('Seed failed:', error);
-  try {
-    await mongoose.disconnect();
-  } catch {}
   process.exit(1);
 });

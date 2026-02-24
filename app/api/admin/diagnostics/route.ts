@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyAuth, verifyAdmin } from '@/lib/auth';
-import mongoose from 'mongoose';
+import { connectDB, MySQLDB } from '@/lib/db/mongodb';
 
 export async function GET(request: NextRequest) {
   try {
@@ -14,74 +14,65 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: adminCheck.error }, { status: adminCheck.status });
     }
 
-    const MONGODB_URI = process.env.MONGODB_URI!;
-    
-    if (!mongoose.connection.readyState) {
-      await mongoose.connect(MONGODB_URI, { dbName: 'club_wine' });
-    }
+    await connectDB();
 
-    const db = mongoose.connection.db;
-    if (!db) {
-      return NextResponse.json(
-        { success: false, error: 'Database connection is not available' },
-        { status: 500 }
-      );
-    }
-    
-    // List all collections
-    const collections = await db.listCollections().toArray();
-    const collectionNames = collections.map(c => c.name);
-    
-    // Count documents in each collection
-    const collectionStats: any = {};
-    for (const name of collectionNames) {
+    const tableRows = await MySQLDB.query<{ table_name: string }[]>(
+      `SELECT table_name
+       FROM information_schema.tables
+       WHERE table_schema = DATABASE()
+       ORDER BY table_name`
+    );
+    const tableNames = tableRows.map((row) => row.table_name);
+
+    const tableStats: Record<string, number | string> = {};
+    for (const name of tableNames) {
       try {
-        const count = await db.collection(name).countDocuments();
-        collectionStats[name] = count;
-      } catch (error) {
-        collectionStats[name] = 'Error counting';
+        const countRows = await MySQLDB.query<{ total: number }[]>(`SELECT COUNT(*) AS total FROM ${name}`);
+        tableStats[name] = Number(countRows[0]?.total ?? 0);
+      } catch {
+        tableStats[name] = 'Error counting';
       }
     }
 
-    // Check for Events (capital E) vs events (lowercase)
-    let eventsData: any = null;
-    if (collectionNames.includes('Events')) {
-      const count = await db.collection('Events').countDocuments();
-      const samples = await db.collection('Events').find().limit(3).toArray();
-      eventsData = { collection: 'Events', count, samples };
-    } else if (collectionNames.includes('events')) {
-      const count = await db.collection('events').countDocuments();
-      const samples = await db.collection('events').find().limit(3).toArray();
-      eventsData = { collection: 'events', count, samples };
-    }
+    const eventsCountRows = tableNames.includes('events')
+      ? await MySQLDB.query<{ total: number }[]>('SELECT COUNT(*) AS total FROM events')
+      : [];
+    const eventsSampleRows = tableNames.includes('events')
+      ? await MySQLDB.query<Record<string, unknown>[]>('SELECT * FROM events ORDER BY event_date DESC LIMIT 3')
+      : [];
+    const eventsData = tableNames.includes('events')
+      ? { table: 'events', count: Number(eventsCountRows[0]?.total ?? 0), samples: eventsSampleRows }
+      : null;
 
-    // Check EventRegistrations
-    let registrationsData: any = null;
-    const registrationCollections = collectionNames.filter(n => 
-      n.toLowerCase().includes('registration')
-    );
-    
-    if (registrationCollections.length > 0) {
-      const collName = registrationCollections[0];
-      const count = await db.collection(collName).countDocuments();
-      const samples = await db.collection(collName).find().limit(3).toArray();
-      registrationsData = { collection: collName, count, samples };
-    }
+    const registrationsCountRows = tableNames.includes('event_registrations')
+      ? await MySQLDB.query<{ total: number }[]>('SELECT COUNT(*) AS total FROM event_registrations')
+      : [];
+    const registrationsSampleRows = tableNames.includes('event_registrations')
+      ? await MySQLDB.query<Record<string, unknown>[]>('SELECT * FROM event_registrations ORDER BY registered_at DESC LIMIT 3')
+      : [];
+    const registrationsData = tableNames.includes('event_registrations')
+      ? {
+          table: 'event_registrations',
+          count: Number(registrationsCountRows[0]?.total ?? 0),
+          samples: registrationsSampleRows
+        }
+      : null;
 
     return NextResponse.json({
       success: true,
-      database: 'club_wine',
-      collections: collectionNames,
-      collection_counts: collectionStats,
+      database: process.env.MYSQL_DATABASE || 'configured_db',
+      tables: tableNames,
+      table_counts: tableStats,
       events_analysis: eventsData,
       registrations_analysis: registrationsData,
-      note: 'Mongoose converts model names to lowercase plural. Event -> events, EventRegistration -> eventregistrations'
+      note: 'Diagnostics are now based on MySQL tables.'
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[Diagnostics] Error:', error);
+    const message = error instanceof Error ? error.message : 'Unknown error';
     return NextResponse.json({
       success: false,
-      error: error.message
+      error: message
     }, { status: 500 });
   }
 }

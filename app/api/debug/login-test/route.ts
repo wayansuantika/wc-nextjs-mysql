@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { UserDB } from '@/lib/db/mongodb';
 import { verifyPassword } from '@/lib/auth';
-import mongoose from 'mongoose';
 
-export async function GET(request: NextRequest) {
-  const diagnostics: any = {
+export async function GET(_request: NextRequest) {
+  const diagnostics: {
+    timestamp: string;
+    steps: Array<Record<string, unknown>>;
+  } = {
     timestamp: new Date().toISOString(),
     steps: []
   };
@@ -14,22 +16,22 @@ export async function GET(request: NextRequest) {
     diagnostics.steps.push({
       step: 1,
       name: 'Environment Check',
-      mongodb_uri_exists: !!process.env.MONGODB_URI,
-      mongodb_uri_preview: process.env.MONGODB_URI?.substring(0, 30) + '...',
+      mysql_url_exists: !!process.env.MYSQL_URL,
+      mysql_host_exists: !!process.env.MYSQL_HOST,
+      mysql_database: process.env.MYSQL_DATABASE || null,
       jwt_secret_exists: !!process.env.JWT_SECRET,
       node_env: process.env.NODE_ENV
     });
 
-    // Step 2: Test MongoDB connection
+    // Step 2: Test MySQL connection via UserDB
     try {
       const user = await UserDB.findByEmail('admin@clubwine.com');
       
       diagnostics.steps.push({
         step: 2,
-        name: 'MongoDB Connection',
+        name: 'MySQL Connection',
         status: 'success',
-        connection_state: mongoose.connection.readyState,
-        database_name: mongoose.connection.db?.databaseName
+        database_name: process.env.MYSQL_DATABASE || 'configured_db'
       });
 
       // Step 3: Check if admin user exists
@@ -52,7 +54,7 @@ export async function GET(request: NextRequest) {
         step: 3,
         name: 'Admin User Check',
         status: 'found',
-        user_id: user._id.toString(),
+        user_id: String(user._id),
         email: user.email,
         role: user.role,
         subscription_status: user.subscription_status,
@@ -81,12 +83,13 @@ export async function GET(request: NextRequest) {
           });
         }
 
-      } catch (pwError: any) {
+      } catch (pwError: unknown) {
+        const passwordError = pwError instanceof Error ? pwError.message : 'Unknown error';
         diagnostics.steps.push({
           step: 4,
           name: 'Password Verification',
           status: 'error',
-          error: pwError.message
+          error: passwordError
         });
 
         return NextResponse.json({
@@ -110,29 +113,31 @@ export async function GET(request: NextRequest) {
         diagnostics
       });
 
-    } catch (dbError: any) {
+    } catch (dbError: unknown) {
+      const databaseError = dbError as { message?: string; code?: string; name?: string };
       diagnostics.steps.push({
         step: 2,
-        name: 'MongoDB Connection',
+        name: 'MySQL Connection',
         status: 'error',
-        error: dbError.message,
-        error_code: dbError.code,
-        error_name: dbError.name
+        error: databaseError.message || 'Unknown error',
+        error_code: databaseError.code,
+        error_name: databaseError.name
       });
 
       return NextResponse.json({
         success: false,
-        issue: 'MongoDB connection failed',
-        hint: 'Check MONGODB_URI in .env and MongoDB Atlas IP whitelist',
+        issue: 'MySQL connection failed',
+        hint: 'Check MYSQL_URL (or MYSQL_HOST/MYSQL_USER/MYSQL_DATABASE) in .env and verify server access.',
         diagnostics
       }, { status: 500 });
     }
 
-  } catch (error: any) {
+  } catch (error: unknown) {
+    const unexpectedError = error instanceof Error ? error.message : 'Unknown error';
     return NextResponse.json({
       success: false,
       issue: 'Unexpected error',
-      error: error.message,
+      error: unexpectedError,
       diagnostics
     }, { status: 500 });
   }

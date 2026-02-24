@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyAuth, verifyAdmin } from '@/lib/auth';
-import { connectDB } from '@/lib/db/mongodb';
-import * as models from '@/lib/db/models';
+import { connectDB, MySQLDB } from '@/lib/db/mongodb';
 
 export async function POST(request: NextRequest) {
   try {
@@ -24,13 +23,11 @@ export async function POST(request: NextRequest) {
 
     // Find all registrations without reservation codes
     console.log('[Migration] Searching for registrations without codes...');
-    const registrationsWithoutCode = await models.EventRegistration.find({
-      $or: [
-        { reservation_code: { $exists: false } },
-        { reservation_code: null },
-        { reservation_code: '' }
-      ]
-    });
+    const registrationsWithoutCode = await MySQLDB.query<{ id: string }[]>(
+      `SELECT id
+       FROM event_registrations
+       WHERE reservation_code IS NULL OR reservation_code = ''`
+    );
 
     console.log(`[Migration] Found ${registrationsWithoutCode.length} registrations without codes`);
 
@@ -57,15 +54,19 @@ export async function POST(request: NextRequest) {
         }
 
         // Check if code already exists
-        const existingCode = await models.EventRegistration.findOne({ reservation_code: reservationCode });
-        if (!existingCode) {
+        const existingCode = await MySQLDB.query<{ id: string }[]>(
+          'SELECT id FROM event_registrations WHERE reservation_code = ? LIMIT 1',
+          [reservationCode]
+        );
+        if (existingCode.length === 0) {
           isUnique = true;
         }
       }
 
-      // Update the registration
-      registration.reservation_code = reservationCode;
-      await registration.save();
+      await MySQLDB.query(
+        'UPDATE event_registrations SET reservation_code = ? WHERE id = ?',
+        [reservationCode, registration.id]
+      );
       updated++;
       
       if (updated % 10 === 0) {

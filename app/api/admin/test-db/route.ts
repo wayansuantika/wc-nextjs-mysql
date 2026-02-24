@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyAuth, verifyAdmin } from '@/lib/auth';
-import { connectDB } from '@/lib/db/mongodb';
-import * as models from '@/lib/db/models';
+import { connectDB, MySQLDB } from '@/lib/db/mongodb';
 
 export async function GET(request: NextRequest) {
   try {
@@ -19,36 +18,52 @@ export async function GET(request: NextRequest) {
     await connectDB();
     console.log('[Test] Connected successfully');
 
-    // Count total registrations
-    const totalRegistrations = await models.EventRegistration.countDocuments();
+    const totalRows = await MySQLDB.query<{ total: number }[]>('SELECT COUNT(*) AS total FROM event_registrations');
+    const totalRegistrations = Number(totalRows[0]?.total ?? 0);
     console.log('[Test] Total registrations:', totalRegistrations);
 
-    // Count registrations without codes
-    const withoutCode = await models.EventRegistration.countDocuments({
-      $or: [
-        { reservation_code: { $exists: false } },
-        { reservation_code: null },
-        { reservation_code: '' }
-      ]
-    });
+    const withoutRows = await MySQLDB.query<{ total: number }[]>(
+      `SELECT COUNT(*) AS total
+       FROM event_registrations
+       WHERE reservation_code IS NULL OR reservation_code = ''`
+    );
+    const withoutCode = Number(withoutRows[0]?.total ?? 0);
     console.log('[Test] Without codes:', withoutCode);
 
-    // Count registrations WITH codes
-    const withCode = await models.EventRegistration.countDocuments({
-      reservation_code: { $exists: true, $nin: [null, ''] }
-    });
+    const withRows = await MySQLDB.query<{ total: number }[]>(
+      `SELECT COUNT(*) AS total
+       FROM event_registrations
+       WHERE reservation_code IS NOT NULL AND reservation_code <> ''`
+    );
+    const withCode = Number(withRows[0]?.total ?? 0);
     console.log('[Test] With codes:', withCode);
 
-    // Get sample registrations
-    const samples = await models.EventRegistration.find()
-      .limit(5)
-      .populate('user_id', 'email')
-      .populate('event_id', 'title');
+    const samples = await MySQLDB.query<{
+      id: string;
+      user_email: string | null;
+      event_title: string | null;
+      reservation_code: string | null;
+      status: string;
+      registered_at: Date;
+    }[]>(
+      `SELECT
+          er.id,
+          u.email AS user_email,
+          e.title AS event_title,
+          er.reservation_code,
+          er.status,
+          er.registered_at
+       FROM event_registrations er
+       LEFT JOIN users u ON u.id = er.user_id
+       LEFT JOIN events e ON e.id = er.event_id
+       ORDER BY er.registered_at DESC
+       LIMIT 5`
+    );
 
-    const sampleData = samples.map(reg => ({
-      id: reg._id,
-      user_email: reg.user_id?.email || 'Unknown',
-      event_title: reg.event_id?.title || 'Unknown',
+    const sampleData = samples.map((reg) => ({
+      id: reg.id,
+      user_email: reg.user_email || 'Unknown',
+      event_title: reg.event_title || 'Unknown',
       reservation_code: reg.reservation_code || 'NOT SET',
       status: reg.status,
       registered_at: reg.registered_at
@@ -64,12 +79,14 @@ export async function GET(request: NextRequest) {
       },
       samples: sampleData
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[Test] Error:', error);
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    const stack = error instanceof Error ? error.stack : undefined;
     return NextResponse.json({
       success: false,
-      error: error.message,
-      stack: error.stack
+      error: message,
+      stack
     }, { status: 500 });
   }
 }

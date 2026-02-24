@@ -39,7 +39,10 @@ if (fs.existsSync(envPath)) {
   
   const envContent = fs.readFileSync(envPath, 'utf8');
   const envVars = {
-    MONGODB_URI: envContent.includes('MONGODB_URI=') && !envContent.match(/MONGODB_URI=\s*$/m),
+    MYSQL_URL: envContent.includes('MYSQL_URL=') && !envContent.match(/MYSQL_URL=\s*$/m),
+    MYSQL_HOST: envContent.includes('MYSQL_HOST=') && !envContent.match(/MYSQL_HOST=\s*$/m),
+    MYSQL_USER: envContent.includes('MYSQL_USER=') && !envContent.match(/MYSQL_USER=\s*$/m),
+    MYSQL_DATABASE: envContent.includes('MYSQL_DATABASE=') && !envContent.match(/MYSQL_DATABASE=\s*$/m),
     JWT_SECRET: envContent.includes('JWT_SECRET=') && !envContent.match(/JWT_SECRET=\s*$/m),
     XENDIT_SECRET_KEY: envContent.includes('XENDIT_SECRET_KEY=') && !envContent.match(/XENDIT_SECRET_KEY=\s*$/m)
   };
@@ -67,7 +70,7 @@ if (fs.existsSync(packageJsonPath)) {
   const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   const dependencies = { ...packageJson.dependencies, ...packageJson.devDependencies };
   
-  const requiredDeps = ['mongoose', 'bcryptjs', 'jsonwebtoken', 'next', 'react'];
+  const requiredDeps = ['mysql2', 'bcryptjs', 'jsonwebtoken', 'next', 'react'];
   
   for (const dep of requiredDeps) {
     try {
@@ -84,8 +87,8 @@ if (fs.existsSync(packageJsonPath)) {
 }
 console.log();
 
-// Check 4: MongoDB Connection
-console.log('✓ Check 4: MongoDB Connection');
+// Check 4: MySQL Connection
+console.log('✓ Check 4: MySQL Connection');
 try {
   // Load .env manually
   const envPath = path.resolve(process.cwd(), '.env');
@@ -104,44 +107,53 @@ try {
     }
   }
 
-  const mongoose = await import('mongoose');
-  const MONGODB_URI = process.env.MONGODB_URI;
+  const mysql = await import('mysql2/promise');
+  const MYSQL_URL = process.env.MYSQL_URL;
+  const MYSQL_HOST = process.env.MYSQL_HOST;
+  const MYSQL_PORT = Number(process.env.MYSQL_PORT || 3306);
+  const MYSQL_USER = process.env.MYSQL_USER;
+  const MYSQL_PASSWORD = process.env.MYSQL_PASSWORD;
+  const MYSQL_DATABASE = process.env.MYSQL_DATABASE;
   
-  if (!MONGODB_URI) {
-    console.log('  MONGODB_URI not set ✗');
-    results.failed.push('MONGODB_URI environment variable is not set');
+  if (!MYSQL_URL && (!MYSQL_HOST || !MYSQL_USER || !MYSQL_DATABASE)) {
+    console.log('  MySQL env is incomplete ✗');
+    results.failed.push('Provide MYSQL_URL or MYSQL_HOST/MYSQL_USER/MYSQL_DATABASE in .env');
   } else {
-    console.log('  MONGODB_URI is set ✓');
+    console.log('  MySQL env is set ✓');
     console.log('  Attempting connection...');
-    
-    await mongoose.default.connect(MONGODB_URI, { 
-      dbName: 'club_wine',
-      serverSelectionTimeoutMS: 10000
-    });
-    
-    console.log('  MongoDB connected successfully ✓');
-    console.log(`  Database: ${mongoose.default.connection.db.databaseName}`);
-    
-    // Test if Users collection exists
-    const collections = await mongoose.default.connection.db.listCollections().toArray();
-    const collectionNames = collections.map(c => c.name);
-    console.log(`  Collections found: ${collectionNames.length}`);
-    
-    if (collectionNames.includes('Users')) {
-      const usersCount = await mongoose.default.connection.db.collection('Users').countDocuments();
-      console.log(`  Users collection: ${usersCount} documents ✓`);
-      results.passed.push(`MongoDB connected, ${usersCount} users found`);
+
+    const pool = MYSQL_URL
+      ? mysql.createPool({ uri: MYSQL_URL, connectionLimit: 2 })
+      : mysql.createPool({
+          host: MYSQL_HOST,
+          port: MYSQL_PORT,
+          user: MYSQL_USER,
+          password: MYSQL_PASSWORD,
+          database: MYSQL_DATABASE,
+          connectionLimit: 2
+        });
+
+    await pool.query('SELECT 1');
+    const [tables] = await pool.query('SHOW TABLES');
+    console.log(`  MySQL connected successfully ✓`);
+    console.log(`  Tables found: ${tables.length}`);
+
+    const [userRows] = await pool.query('SELECT COUNT(*) AS total FROM users');
+    const usersCount = Number(userRows[0]?.total ?? 0);
+    if (Number.isFinite(usersCount)) {
+      console.log(`  users table: ${usersCount} rows ✓`);
+      results.passed.push(`MySQL connected, ${usersCount} users found`);
     } else {
-      console.log('  Users collection NOT FOUND ✗');
-      results.warnings.push('Users collection does not exist - run seed script');
+      console.log('  users table not available ✗');
+      results.warnings.push('users table missing - start app once to auto-create schema');
     }
-    
-    await mongoose.default.disconnect();
+
+    await pool.end();
   }
 } catch (error) {
-  console.log(`  MongoDB connection FAILED ✗`);
+  console.log(`  MySQL connection FAILED ✗`);
   console.log(`  Error: ${error.message}`);
-  results.failed.push(`MongoDB connection failed: ${error.message}`);
+  results.failed.push(`MySQL connection failed: ${error.message}`);
 }
 console.log();
 
@@ -184,7 +196,7 @@ if (results.failed.length === 0) {
   console.log('If login still fails, check:');
   console.log('  1. Server logs: pm2 logs <app-name>');
   console.log('  2. Browser console for client-side errors');
-  console.log('  3. MongoDB Atlas IP whitelist includes your server IP');
+  console.log('  3. MySQL server is reachable from this host');
   process.exit(0);
 } else {
   console.log('❗ Fix the failed checks above and try again.\n');
@@ -192,6 +204,6 @@ if (results.failed.length === 0) {
   console.log('  • npm install');
   console.log('  • npm run build');
   console.log('  • node scripts/seed-test-accounts.mjs');
-  console.log('  • Check MongoDB Atlas Network Access (IP whitelist)');
+  console.log('  • Check MySQL network access and credentials');
   process.exit(1);
 }
